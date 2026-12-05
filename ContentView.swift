@@ -1,8 +1,120 @@
 import SwiftUI
 
+private let appBackground = Color(red: 0.035, green: 0.045, blue: 0.08)
+
 struct ContentView: View {
     @EnvironmentObject private var store: PlaylistStore
-    @State private var showingXtream = false
+
+    var body: some View {
+        Group {
+            if store.hasSource {
+                MainView()
+            } else {
+                AccessView()
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .alert("تنبيه", isPresented: Binding(
+            get: { store.errorMessage != nil },
+            set: { if !$0 { store.errorMessage = nil } }
+        )) {
+            Button("حسناً", role: .cancel) { store.errorMessage = nil }
+        } message: {
+            Text(store.errorMessage ?? "")
+        }
+    }
+}
+
+// MARK: - شاشة الدخول (رابط أو رمز وصول)
+
+private struct AccessView: View {
+    @EnvironmentObject private var store: PlaylistStore
+    @State private var input = ""
+    @FocusState private var focused: Bool
+
+    private var canSubmit: Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isLoading
+    }
+
+    var body: some View {
+        ZStack {
+            appBackground.ignoresSafeArea()
+
+            VStack(spacing: 24) {
+                Image(systemName: "play.tv.fill")
+                    .font(.system(size: 52))
+                    .foregroundStyle(.tint)
+                Text("IPTV Player")
+                    .font(.title.bold())
+
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("رابط القائمة أو رمز الوصول")
+                        .font(.subheadline)
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "link")
+                            .foregroundStyle(.secondary)
+                        TextField("أدخل الرمز أو الرابط", text: $input)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .focused($focused)
+                            .onSubmit { submit() }
+                    }
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.07)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(focused ? Color.blue : Color.white.opacity(0.12), lineWidth: 2)
+                    )
+
+                    Button {
+                        submit()
+                    } label: {
+                        ZStack {
+                            if store.isLoading {
+                                ProgressView().tint(.white)
+                            } else {
+                                Text("فتح قائمة التشغيل")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.31, green: 0.64, blue: 1.0),
+                                         Color(red: 0.15, green: 0.33, blue: 0.97)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16)
+                        )
+                        .opacity(canSubmit ? 1 : 0.5)
+                    }
+                    .disabled(!canSubmit)
+                }
+                .padding(20)
+                .background(RoundedRectangle(cornerRadius: 28).fill(Color.white.opacity(0.05)))
+                .overlay(RoundedRectangle(cornerRadius: 28).stroke(Color.white.opacity(0.1), lineWidth: 1))
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        focused = false
+        let value = input
+        Task { await store.open(value) }
+    }
+}
+
+// MARK: - الشاشة الرئيسية
+
+private struct MainView: View {
+    @EnvironmentObject private var store: PlaylistStore
     @State private var showingLogout = false
     @State private var fullScreen = false
 
@@ -20,7 +132,7 @@ struct ContentView: View {
                     channelList
                 }
             }
-            .background(Color(red: 0.035, green: 0.045, blue: 0.08))
+            .background(appBackground)
             .overlay {
                 if store.isLoading {
                     ProgressView("جارٍ التحميل...")
@@ -36,7 +148,6 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(!store.hasLogin)
 
                     Button {
                         fullScreen = true
@@ -50,42 +161,21 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "rectangle.portrait.and.arrow.right")
                     }
-                    .disabled(!store.hasLogin)
                 }
             }
-            .sheet(isPresented: $showingXtream) {
-                XtreamLoginSheet()
-                    .environmentObject(store)
-            }
-            .confirmationDialog("تسجيل الخروج", isPresented: $showingLogout, titleVisibility: .visible) {
-                Button("تسجيل الخروج", role: .destructive) { store.logout() }
+            .confirmationDialog("تغيير القائمة", isPresented: $showingLogout, titleVisibility: .visible) {
+                Button("خروج وإدخال رمز جديد", role: .destructive) { store.logout() }
                 Button("إلغاء", role: .cancel) {}
             } message: {
-                Text("سيتم حذف بيانات الدخول والقنوات المحفوظة من الجهاز.")
-            }
-            .alert("تنبيه", isPresented: Binding(
-                get: { store.errorMessage != nil },
-                set: { if !$0 { store.errorMessage = nil } }
-            )) {
-                Button("حسناً", role: .cancel) { store.errorMessage = nil }
-            } message: {
-                Text(store.errorMessage ?? "")
+                Text("سيتم حذف القائمة المحفوظة من الجهاز.")
             }
             .fullScreenCover(isPresented: $fullScreen) {
                 if let channel = store.selectedChannel {
                     FullPlayerScreen(channel: channel)
                 }
             }
-            .onAppear {
-                if !store.hasLogin {
-                    showingXtream = true
-                }
-            }
         }
-        .environment(\.layoutDirection, .rightToLeft)
     }
-
-    // MARK: - الأقسام
 
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -138,16 +228,11 @@ struct ContentView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label("لا توجد قنوات", systemImage: "tv")
-        } description: {
-            Text("ادخل بالكود لعرض القنوات.")
-        } actions: {
-            Button("الدخول بالكود") {
-                showingXtream = true
-            }
-            .buttonStyle(.borderedProminent)
-        }
+        ContentUnavailableView(
+            "لا توجد قنوات",
+            systemImage: "tv",
+            description: Text("اضغط زر التحديث لإعادة تحميل القائمة.")
+        )
         .frame(maxHeight: .infinity)
     }
 
@@ -216,56 +301,6 @@ struct ContentView: View {
             .padding(.horizontal)
             .padding(.top, 8)
         }
-    }
-}
-
-// MARK: - شاشة الدخول بالكود
-
-private struct XtreamLoginSheet: View {
-    @EnvironmentObject private var store: PlaylistStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var server = ""
-    @State private var username = ""
-    @State private var password = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("http://example.com:8080", text: $server)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("اسم المستخدم", text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("كلمة المرور", text: $password)
-                } header: {
-                    Text("بيانات الاشتراك")
-                } footer: {
-                    Text("أدخل عنوان السيرفر واسم المستخدم وكلمة المرور كما أعطاك مزوّد الخدمة.")
-                }
-            }
-            .navigationTitle("الدخول بالكود")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("إلغاء") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("دخول") {
-                        let s = server
-                        let u = username
-                        let p = password
-                        dismiss()
-                        Task { await store.loginXtream(server: s, username: u, password: p) }
-                    }
-                    .disabled(server.isEmpty || username.isEmpty || password.isEmpty)
-                }
-            }
-        }
-        .environment(\.layoutDirection, .rightToLeft)
-        .preferredColorScheme(.dark)
     }
 }
 
