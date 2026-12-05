@@ -1,19 +1,15 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var store: PlaylistStore
-    @State private var showingImporter = false
-    @State private var showingURLPrompt = false
     @State private var showingXtream = false
-    @State private var playlistURL = ""
+    @State private var showingLogout = false
     @State private var fullScreen = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 playerSection
-                addMenu
                 if !store.channels.isEmpty {
                     filterBar
                 }
@@ -40,7 +36,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(!store.canRefresh)
+                    .disabled(!store.hasLogin)
 
                     Button {
                         fullScreen = true
@@ -48,36 +44,24 @@ struct ContentView: View {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     .disabled(store.selectedChannel == nil)
-                }
-            }
-            .fileImporter(
-                isPresented: $showingImporter,
-                allowedContentTypes: [.plainText, .data],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    Task { await store.loadPlaylist(file: url) }
-                case .failure(let error):
-                    store.errorMessage = error.localizedDescription
+
+                    Button {
+                        showingLogout = true
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                    }
+                    .disabled(!store.hasLogin)
                 }
             }
             .sheet(isPresented: $showingXtream) {
                 XtreamLoginSheet()
                     .environmentObject(store)
             }
-            .alert("إضافة قائمة M3U", isPresented: $showingURLPrompt) {
-                TextField("https://example.com/list.m3u", text: $playlistURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("تحميل") {
-                    let value = playlistURL
-                    Task { await store.loadPlaylist(address: value) }
-                }
+            .confirmationDialog("تسجيل الخروج", isPresented: $showingLogout, titleVisibility: .visible) {
+                Button("تسجيل الخروج", role: .destructive) { store.logout() }
                 Button("إلغاء", role: .cancel) {}
             } message: {
-                Text("ألصق رابط قائمة M3U أو M3U8 تملك حق استخدامها.")
+                Text("سيتم حذف بيانات الدخول والقنوات المحفوظة من الجهاز.")
             }
             .alert("تنبيه", isPresented: Binding(
                 get: { store.errorMessage != nil },
@@ -92,36 +76,16 @@ struct ContentView: View {
                     FullPlayerScreen(channel: channel)
                 }
             }
+            .onAppear {
+                if !store.hasLogin {
+                    showingXtream = true
+                }
+            }
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
 
     // MARK: - الأقسام
-
-    private var addMenu: some View {
-        Menu {
-            Button {
-                showingXtream = true
-            } label: {
-                Label("دخول بالكود (Xtream)", systemImage: "key")
-            }
-            Button {
-                showingURLPrompt = true
-            } label: {
-                Label("رابط M3U", systemImage: "link")
-            }
-            Button {
-                showingImporter = true
-            } label: {
-                Label("ملف من الجهاز", systemImage: "doc")
-            }
-        } label: {
-            Label("إضافة قائمة", systemImage: "plus")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .padding()
-    }
 
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -144,6 +108,7 @@ struct ContentView: View {
             .padding(.horizontal)
         }
         .frame(height: 40)
+        .padding(.top, 8)
     }
 
     private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -169,15 +134,20 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
     }
 
     private var emptyState: some View {
-        ContentUnavailableView(
-            "لا توجد قائمة تشغيل",
-            systemImage: "tv",
-            description: Text("ادخل بالكود، أو أضف رابط M3U، أو استورد ملفاً من جهازك.")
-        )
+        ContentUnavailableView {
+            Label("لا توجد قنوات", systemImage: "tv")
+        } description: {
+            Text("ادخل بالكود لعرض القنوات.")
+        } actions: {
+            Button("الدخول بالكود") {
+                showingXtream = true
+            }
+            .buttonStyle(.borderedProminent)
+        }
         .frame(maxHeight: .infinity)
     }
 
