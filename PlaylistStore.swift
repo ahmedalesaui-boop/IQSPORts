@@ -4,12 +4,6 @@ import Security
 
 // MARK: - نماذج مساعدة
 
-struct XtreamLogin: Codable {
-    var server: String
-    var username: String
-    var password: String
-}
-
 private struct CachedChannel: Codable {
     let name: String
     let url: String
@@ -67,6 +61,11 @@ private enum Keychain {
 
 @MainActor
 final class PlaylistStore: ObservableObject {
+
+    /// رابط ملف الأكواد (JSON). عدّله ليطابق مستودعك على GitHub.
+    /// الصيغة: { "22455": "http://example.com/get.php?username=U&password=P&type=m3u_plus" }
+    static let codesEndpoint = "https://raw.githubusercontent.com/ahmedalesaui-boop/IQSPORTs/main/codes.json"
+
     @Published var channels: [Channel] = []
     @Published var groups: [String] = []
     @Published var selectedChannel: Channel?
@@ -75,16 +74,11 @@ final class PlaylistStore: ObservableObject {
     @Published var showFavoritesOnly = false
     @Published var favorites: Set<String> = []
     @Published var isLoading = false
-    @Published var hasLogin = false
+    @Published var hasSource = false
     @Published var errorMessage: String?
 
-    private let addressKey = "lastPlaylistAddress"
     private let favoritesKey = "favoriteStreams"
-    private let loginKey = "xtreamLogin"
-    private var lastAddress: String?
-
-    private static let pathSafe = CharacterSet.alphanumerics
-        .union(CharacterSet(charactersIn: "-._~"))
+    private let sourceKey = "playlistSource"
 
     private var cacheURL: URL {
         FileManager.default
@@ -94,8 +88,7 @@ final class PlaylistStore: ObservableObject {
 
     init() {
         favorites = Set(UserDefaults.standard.stringArray(forKey: favoritesKey) ?? [])
-        lastAddress = UserDefaults.standard.string(forKey: addressKey)
-        hasLogin = loadLogin() != nil
+        hasSource = Keychain.load(sourceKey) != nil
         Task { await restore() }
     }
 
@@ -132,21 +125,49 @@ final class PlaylistStore: ObservableObject {
         UserDefaults.standard.set(Array(favorites), forKey: favoritesKey)
     }
 
-    // MARK: - استعادة وتحديث
+    // MARK: - فتح القائمة (رابط أو رمز وصول)
 
-    var canRefresh: Bool {
-        hasLogin
-    }
+    func open(_ rawInput: String, silent: Bool = false) async {
+        let input = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return }
 
-    func refresh() async {
-        if let login = loadLogin() {
-            await loginXtream(server: login.server, username: login.username, password: login.password)
+        if !silent { isLoading = true }
+        defer { if !silent { isLoading = false } }
+
+        do {
+            let address = try await resolve(input)
+            guard let url = URL(string: address),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+                throw PlaylistError.message("رابط القائمة غير صحيح.")
+            }
+
+            let data = try await fetchData(url)
+            let text = String(decoding: data, as: UTF8.self)
+            let parsed = await Task.detached(priority: .userInitiated) {
+                M3UParser.parse(text)
+            }.value
+
+            guard apply(parsed) else {
+                throw PlaylistError.message("لم يتم العثور على قنوات صالحة في هذه القائمة.")
+            }
+            saveCache(parsed)
+            Keychain.save(input, for: sourceKey)
+            hasSource = true
+            errorMessage = nil
+        } catch {
+            if !silent { errorMessage = error.localizedDescription }
         }
     }
 
+    func refresh() async {
+        guard let input = Keychain.load(sourceKey) else { return }
+        await open(input)
+    }
+
     func logout() {
-        rememberSource(address: nil, login: nil)
+        Keychain.delete(sourceKey)
         try? FileManager.default.removeItem(at: cacheURL)
+        hasSource = false
         channels = []
         groups = []
         selectedChannel = nil
@@ -155,144 +176,35 @@ final class PlaylistStore: ObservableObject {
         searchText = ""
     }
 
+    // MARK: - داخلي
+
     private func restore() async {
-        guard let login = loadLogin() else { return }
+        guard let input = Keychain.load(sourceKey) else { return }
         let cached = loadCache()
         if !cached.isEmpty { _ = apply(cached) }
-        await loginXtream(server: login.server, username: login.username,
-                          password: login.password, silent: true)
+        await open(input, silent: true)
     }
 
-    // MARK: - تحميل ملف
-
-    func loadPlaylist(file url: URL) async {
-        isLoading = true
-        defer { isLoading = false }
-
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-
-        do {
-            let data = try Data(contentsOf: url)
-            let text = String(decoding: data, as: UTF8.self)
-            let parsed = await Task.detached(priority: .userInitiated) {
-                M3UParser.parse(text)
-            }.value
-            if apply(parsed) {
-                saveCache(parsed)
-                rememberSource(address: nil, login: nil)
-                errorMessage = nil
-            } else {
-                errorMessage = "لم يتم العثور على روابط قنوات صالحة في الملف."
-            }
-        } catch {
-            errorMessage = "تعذر قراءة الملف: \(error.localizedDescription)"
+    /// يحوّل المُدخل إلى رابط قائمة: الرابط يبقى كما هو، والرمز يُبحث عنه في ملف الأكواد.
+    private func resolve(_ input: String) async throws -> String {
+        let lower = input.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return input
         }
+
+        guard !Self.codesEndpoint.isEmpty, let endpoint = URL(string: Self.codesEndpoint) else {
+            throw PlaylistError.message("لم يتم ضبط مصدر الأكواد.")
+        }
+        let data = try await fetchData(endpoint)
+        guard let table = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw PlaylistError.message("ملف الأكواد غير صالح.")
+        }
+        guard let value = table[input] as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PlaylistError.message("رمز الوصول غير صحيح.")
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-
-    // MARK: - تحميل رابط M3U
-
-    func loadPlaylist(address: String, silent: Bool = false) async {
-        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-            if !silent { errorMessage = "أدخل رابط قائمة صحيحاً يبدأ بـ http أو https." }
-            return
-        }
-
-        if !silent { isLoading = true }
-        defer { if !silent { isLoading = false } }
-
-        do {
-            let data = try await fetchData(url)
-            let text = String(decoding: data, as: UTF8.self)
-            let parsed = await Task.detached(priority: .userInitiated) {
-                M3UParser.parse(text)
-            }.value
-            if apply(parsed) {
-                saveCache(parsed)
-                rememberSource(address: trimmed, login: nil)
-                errorMessage = nil
-            } else if !silent {
-                errorMessage = "الرابط لا يحتوي على قنوات M3U صالحة."
-            }
-        } catch {
-            if !silent { errorMessage = "فشل تحميل القائمة: \(error.localizedDescription)" }
-        }
-    }
-
-    // MARK: - الدخول بالكود (Xtream)
-
-    func loginXtream(server: String, username: String, password: String, silent: Bool = false) async {
-        if !silent { isLoading = true }
-        defer { if !silent { isLoading = false } }
-
-        do {
-            let base = try normalizedBase(server)
-            let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pass = password.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            // 1) التحقق من الحساب
-            let infoData = try await fetchData(apiURL(base, user, pass, action: nil))
-            guard let info = try jsonObject(infoData) as? [String: Any],
-                  let userInfo = info["user_info"] as? [String: Any],
-                  text(userInfo["auth"]) == "1" else {
-                throw PlaylistError.message("بيانات الدخول غير صحيحة.")
-            }
-            let status = text(userInfo["status"])
-            if !status.isEmpty && status.lowercased() != "active" {
-                throw PlaylistError.message("الاشتراك غير فعّال (\(status)).")
-            }
-            let formats = (userInfo["allowed_output_formats"] as? [String]) ?? []
-            let ext = formats.contains("m3u8") ? "m3u8" : "ts"
-
-            // 2) التصنيفات
-            var categoryNames: [String: String] = [:]
-            if let data = try? await fetchData(apiURL(base, user, pass, action: "get_live_categories")),
-               let cats = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
-                for cat in cats {
-                    categoryNames[text(cat["category_id"])] = text(cat["category_name"])
-                }
-            }
-
-            // 3) القنوات
-            let streamsData = try await fetchData(apiURL(base, user, pass, action: "get_live_streams"))
-            guard let streams = try jsonObject(streamsData) as? [[String: Any]], !streams.isEmpty else {
-                throw PlaylistError.message("لم يتم العثور على قنوات في هذا الحساب.")
-            }
-
-            let encUser = user.addingPercentEncoding(withAllowedCharacters: Self.pathSafe) ?? user
-            let encPass = pass.addingPercentEncoding(withAllowedCharacters: Self.pathSafe) ?? pass
-
-            var result: [Channel] = []
-            result.reserveCapacity(streams.count)
-            for item in streams {
-                let id = text(item["stream_id"])
-                guard !id.isEmpty,
-                      let url = URL(string: "\(base)/live/\(encUser)/\(encPass)/\(id).\(ext)") else { continue }
-                let name = text(item["name"])
-                let icon = text(item["stream_icon"])
-                result.append(Channel(
-                    name: name.isEmpty ? "قناة \(id)" : name,
-                    streamURL: url,
-                    group: categoryNames[text(item["category_id"])],
-                    logoURL: icon.isEmpty ? nil : URL(string: icon)
-                ))
-            }
-
-            if apply(result) {
-                saveCache(result)
-                rememberSource(address: nil, login: XtreamLogin(server: base, username: user, password: pass))
-                errorMessage = nil
-            } else {
-                throw PlaylistError.message("لم يتم العثور على قنوات في هذا الحساب.")
-            }
-        } catch {
-            if !silent { errorMessage = error.localizedDescription }
-        }
-    }
-
-    // MARK: - أدوات داخلية
 
     private func apply(_ parsed: [Channel]) -> Bool {
         guard !parsed.isEmpty else { return false }
@@ -307,6 +219,7 @@ final class PlaylistStore: ObservableObject {
     private func fetchData(_ url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("VLC/3.0.20 LibVLC/3.0.20", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
@@ -315,73 +228,7 @@ final class PlaylistStore: ObservableObject {
         return data
     }
 
-    private func jsonObject(_ data: Data) throws -> Any {
-        do {
-            return try JSONSerialization.jsonObject(with: data)
-        } catch {
-            throw PlaylistError.message("الرد ليس من سيرفر Xtream صالح. تأكد من العنوان والمنفذ.")
-        }
-    }
-
-    private func normalizedBase(_ raw: String) throws -> String {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { throw PlaylistError.message("أدخل عنوان السيرفر.") }
-        let lower = value.lowercased()
-        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
-            value = "http://" + value
-        }
-        while value.hasSuffix("/") { value.removeLast() }
-        guard let url = URL(string: value), url.host != nil else {
-            throw PlaylistError.message("عنوان السيرفر غير صحيح.")
-        }
-        return value
-    }
-
-    private func apiURL(_ base: String, _ user: String, _ pass: String, action: String?) throws -> URL {
-        guard var components = URLComponents(string: base + "/player_api.php") else {
-            throw PlaylistError.message("عنوان السيرفر غير صحيح.")
-        }
-        var items = [
-            URLQueryItem(name: "username", value: user),
-            URLQueryItem(name: "password", value: pass)
-        ]
-        if let action { items.append(URLQueryItem(name: "action", value: action)) }
-        components.queryItems = items
-        guard let url = components.url else {
-            throw PlaylistError.message("عنوان السيرفر غير صحيح.")
-        }
-        return url
-    }
-
-    private func text(_ value: Any?) -> String {
-        guard let value, !(value is NSNull) else { return "" }
-        return "\(value)".trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    // MARK: - الحفظ
-
-    private func rememberSource(address: String?, login: XtreamLogin?) {
-        lastAddress = address
-        if let address {
-            UserDefaults.standard.set(address, forKey: addressKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: addressKey)
-        }
-        if let login,
-           let data = try? JSONEncoder().encode(login),
-           let json = String(data: data, encoding: .utf8) {
-            Keychain.save(json, for: loginKey)
-        } else {
-            Keychain.delete(loginKey)
-        }
-        hasLogin = (login != nil)
-    }
-
-    private func loadLogin() -> XtreamLogin? {
-        guard let json = Keychain.load(loginKey),
-              let data = json.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(XtreamLogin.self, from: data)
-    }
+    // MARK: - الحفظ المحلي
 
     private func saveCache(_ list: [Channel]) {
         let items = list.map {
