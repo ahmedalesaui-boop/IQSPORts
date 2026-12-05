@@ -62,9 +62,9 @@ private enum Keychain {
 @MainActor
 final class PlaylistStore: ObservableObject {
 
-    /// رابط ملف الأكواد (JSON). عدّله ليطابق مستودعك على GitHub.
-    /// الصيغة: { "22455": "http://example.com/get.php?username=U&password=P&type=m3u_plus" }
-    static let codesEndpoint = "https://raw.githubusercontent.com/ahmedalesaui-boop/IQSPORTs/main/codes.json"
+    /// رابط ملف الأكواد. يقبل التطبيق عدة صيغ:
+    /// JSON مثل { "22455": "رابط" }، أو أسطر مثل 22455=رابط أو 22455|رابط أو 22455,رابط
+    static let codesEndpoint = "https://vitalscop.com/index.txt"
 
     @Published var channels: [Channel] = []
     @Published var groups: [String] = []
@@ -196,14 +196,57 @@ final class PlaylistStore: ObservableObject {
             throw PlaylistError.message("لم يتم ضبط مصدر الأكواد.")
         }
         let data = try await fetchData(endpoint)
-        guard let table = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw PlaylistError.message("ملف الأكواد غير صالح.")
-        }
-        guard let value = table[input] as? String,
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+
+        // 1) JSON: { "22455": "رابط" } أو { "22455": { "url": "رابط" } }
+        if let table = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let value = table[input] as? String, let link = extractLink(value) {
+                return link
+            }
+            if let item = table[input] as? [String: Any] {
+                for key in ["url", "link", "playlist", "m3u"] {
+                    if let value = item[key] as? String, let link = extractLink(value) {
+                        return link
+                    }
+                }
+            }
             throw PlaylistError.message("رمز الوصول غير صحيح.")
         }
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 2) JSON: [ { "code": "22455", "url": "رابط" } ]
+        if let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+            for item in list {
+                let code = "\(item["code"] ?? item["id"] ?? "")"
+                guard code == input else { continue }
+                for key in ["url", "link", "playlist", "m3u"] {
+                    if let value = item[key] as? String, let link = extractLink(value) {
+                        return link
+                    }
+                }
+            }
+            throw PlaylistError.message("رمز الوصول غير صحيح.")
+        }
+
+        // 3) نص عادي: سطر لكل رمز، مثل 22455=رابط أو 22455|رابط أو 22455,رابط
+        let text = String(decoding: data, as: UTF8.self)
+        let separators = "=|,;:-> \t"
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix(input), line.count > input.count else { continue }
+            let rest = line.dropFirst(input.count)
+            guard let first = rest.first, separators.contains(first) else { continue }
+            if let link = extractLink(String(rest)) {
+                return link
+            }
+        }
+        throw PlaylistError.message("رمز الوصول غير صحيح.")
+    }
+
+    /// يستخرج أول رابط http/https من نص.
+    private func extractLink(_ value: String) -> String? {
+        guard let range = value.range(of: "http", options: .caseInsensitive) else { return nil }
+        let link = String(value[range.lowerBound...])
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"',")))
+        return link.isEmpty ? nil : link
     }
 
     private func apply(_ parsed: [Channel]) -> Bool {
