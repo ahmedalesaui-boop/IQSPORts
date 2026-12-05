@@ -1,0 +1,33 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: pod install
+      - name: Archive
+        run: |
+          xcodebuild archive \
+            -workspace IPTVPlayer.xcworkspace \
+            -scheme IPTVPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/App.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package
+        run: |
+          mkdir -p build/Payload
+          cp -R build/App.xcarchive/Products/Applications/*.app build/Payload/
+          cd build && zip -r IPTVPlayer.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IPTVPlayer-ipa
+          path: build/IPTVPlayer.ipa
