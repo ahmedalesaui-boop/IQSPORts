@@ -75,6 +75,7 @@ final class PlaylistStore: ObservableObject {
     @Published var showFavoritesOnly = false
     @Published var favorites: Set<String> = []
     @Published var isLoading = false
+    @Published var hasLogin = false
     @Published var errorMessage: String?
 
     private let addressKey = "lastPlaylistAddress"
@@ -94,6 +95,7 @@ final class PlaylistStore: ObservableObject {
     init() {
         favorites = Set(UserDefaults.standard.stringArray(forKey: favoritesKey) ?? [])
         lastAddress = UserDefaults.standard.string(forKey: addressKey)
+        hasLogin = loadLogin() != nil
         Task { await restore() }
     }
 
@@ -133,27 +135,32 @@ final class PlaylistStore: ObservableObject {
     // MARK: - استعادة وتحديث
 
     var canRefresh: Bool {
-        loadLogin() != nil || lastAddress != nil
+        hasLogin
     }
 
     func refresh() async {
         if let login = loadLogin() {
             await loginXtream(server: login.server, username: login.username, password: login.password)
-        } else if let address = lastAddress {
-            await loadPlaylist(address: address)
         }
     }
 
+    func logout() {
+        rememberSource(address: nil, login: nil)
+        try? FileManager.default.removeItem(at: cacheURL)
+        channels = []
+        groups = []
+        selectedChannel = nil
+        selectedGroup = nil
+        showFavoritesOnly = false
+        searchText = ""
+    }
+
     private func restore() async {
+        guard let login = loadLogin() else { return }
         let cached = loadCache()
         if !cached.isEmpty { _ = apply(cached) }
-
-        if let login = loadLogin() {
-            await loginXtream(server: login.server, username: login.username,
-                              password: login.password, silent: true)
-        } else if let address = lastAddress {
-            await loadPlaylist(address: address, silent: true)
-        }
+        await loginXtream(server: login.server, username: login.username,
+                          password: login.password, silent: true)
     }
 
     // MARK: - تحميل ملف
@@ -367,6 +374,7 @@ final class PlaylistStore: ObservableObject {
         } else {
             Keychain.delete(loginKey)
         }
+        hasLogin = (login != nil)
     }
 
     private func loadLogin() -> XtreamLogin? {
